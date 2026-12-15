@@ -1,0 +1,118 @@
+name: Ukrainian TTS CPU smoke
+on:
+  push:
+    paths:
+      - '.github/workflows/tts-cpu-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tts-cpu-smoke
+  cancel-in-progress: true
+jobs:
+  mova-access:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Probe actual model bytes without credentials
+        run: |
+          python3 - <<'PY'
+          import urllib.request, urllib.error
+          urls = {
+              "Mova Q4": "https://huggingface.co/Mikhailo/mova-tts/resolve/main/gguf/mova-tts-Q4_K_M.gguf",
+              "NeuCodec decoder": "https://huggingface.co/neuphonic/neucodec-onnx-decoder/resolve/main/model.onnx",
+          }
+          for name, url in urls.items():
+              try:
+                  req = urllib.request.Request(url, headers={"Range": "bytes=0-15"})
+                  with urllib.request.urlopen(req, timeout=40) as response:
+                      data = response.read(16)
+                      print(name, response.status, "bytes read:", len(data))
+              except urllib.error.HTTPError as e:
+                  print(name, "HTTP", e.code, "(access not confirmed)")
+          PY
+  qwen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Install CPU runtime in isolated environment
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          .venv/bin/python -m pip install qwen-tts==0.1.1 holos-tts-onnx==0.4 onnxruntime soundfile huggingface-hub 'git+https://github.com/patriotyk/ipa-uk.git@3faf05e'
+          .venv/bin/python -m pip check
+      - name: Generate synthetic CC0-voice reference and paired samples
+        run: |
+          mkdir -p results
+          .venv/bin/python -m pip freeze > results/dependencies.txt
+          /usr/bin/time -v .venv/bin/python - <<'PY'
+          import gc, json, pathlib, sys, time, resource, hashlib
+          import numpy as np
+          import soundfile as sf
+          from huggingface_hub import HfApi, snapshot_download
+          from holos_onnx import HolosTTS
+          from ipa_uk import ipa
+          out = pathlib.Path("results")
+          report = {"reference": "synthetic Holos CC0 preset; no personal voice recording", "samples": []}
+          def persist():
+              (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+          def save(name, a, sr, elapsed, text):
+              a = np.asarray(a).reshape(-1)
+              if len(a) == 0 or not np.isfinite(a).all():
+                  raise ValueError("Empty or invalid audio")
+              path = out / (name + ".wav")
+              sf.write(path, a, sr, subtype="PCM_16")
+              report["samples"].append({"file": path.name, "text": text, "duration_s": len(a)/sr, "seconds": elapsed, "rtf": elapsed/(len(a)/sr), "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+              persist()
+          repo = "Morkon/holos-native-models"
+          rev = HfApi().model_info(repo).sha
+          folder = snapshot_download(repo, revision=rev, allow_patterns=["holos-onnx/holos_onnx.json", "holos-onnx/voices.npz", "holos-onnx/encoder.onnx*", "holos-onnx/prosody.onnx*", "holos-onnx/decoder.onnx*"])
+          h = HolosTTS(str(pathlib.Path(folder)/"holos-onnx"), providers=["CPUExecutionProvider"])
+          voice = h.list_voices()[3]
+          report["holos"] = {"revision":rev, "voice":str(voice)}
+          ref = "Сього́дні вве́чері ми піде́мо до па́рку. Там ти́хо, і мо́жна тро́хи відпочи́ти."
+          target = "Ти вже вдо́ма? Я ду́мав, що ти пове́рнешся вве́чері."
+          t = time.monotonic()
+          a = h.generate(ipa(ref), voice=voice, speed=0.95)
+          save("reference", a, h.sample_rate, time.monotonic()-t, ref)
+          t = time.monotonic()
+          a = h.generate(ipa(target), voice=voice, speed=0.95)
+          save("holos_control", a, h.sample_rate, time.monotonic()-t, target)
+          del h, a
+          gc.collect()
+          import torch
+          from qwen_tts import Qwen3TTSModel
+          torch.set_num_threads(4)
+          torch.set_num_interop_threads(1)
+          repo = "aloudreader/qwen3-tts-0.6b-uk-styles"
+          rev = HfApi().model_info(repo, revision="117473b").sha
+          folder = snapshot_download(repo, revision=rev, ignore_patterns=["__pycache__/*"])
+          sys.path.insert(0, folder)
+          from uk_style import with_style
+          report["qwen"] = {"revision": rev, "device": "cpu", "dtype": "float32"}
+          persist()
+          model = Qwen3TTSModel.from_pretrained(folder, device_map="cpu", dtype=torch.float32, attn_implementation="sdpa")
+          prompt = model.create_voice_clone_prompt(ref_audio=str(out/"reference.wav"), ref_text=ref.replace("\u0301",""))
+          for name, style in [("qwen_neutral", None), ("qwen_happy", "happy")]:
+              torch.manual_seed(42)
+              t = time.monotonic()
+              with with_style(model, style):
+                  wavs, sr = model.generate_voice_clone(text=target, language="russian", voice_clone_prompt=prompt, non_streaming_mode=True, max_new_tokens=256)
+              save(name, wavs[0], sr, time.monotonic()-t, target)
+          PY
+      - name: Save only short audio test and measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tts-cpu-smoke-results
+          path: results/
+          if-no-files-found: ignore
+          retention-days: 7
